@@ -1,0 +1,328 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <esp_system.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <RF24.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <atomic>
+#include <time.h>
+
+#if !defined(CONFIG_IDF_TARGET_ESP32)
+#error Select ESP32 Dev Module (classic ESP32), not ESP32-C3.
+#endif
+// PocketHub V5.1 | Arduino-ESP32 3.x | standalone sketch
+#define NODE_ID 2
+#define PEER_ID (3-NODE_ID)
+const uint8_t pins[]={13,14,27,26,12,25}; // L,U,R,D,BACK,SELECT
+const uint8_t OLED_SDA=32,OLED_SCL=33,BUZZER=22;
+const uint8_t CE=21,CSN=4,SCK_PIN=23,MOSI_PIN=18,MISO_PIN=5;
+const uint8_t WIFI_CH=6, NRF_CH=76;
+const char *WIFI_NAME="PocketHub WiFi N2",*WIFI_PASS="123456789";
+const char *BLE_NAME="PocketHub Bluetooth N2",*BLE_PASS="12345678";
+const char *WEB_USER="PocketHub Web",*WEB_PASS="1234567890";
+const char *SERVICE="504f434b-4854-4875-6200-000000000001";
+const char *BLE_RX_UUID="504f434b-4854-4875-6200-000000000002";
+const char *BLE_TX_UUID="504f434b-4854-4875-6200-000000000003";
+const uint32_t MAGIC=0x50483531;
+const uint8_t airAddr[2][6]={"PH501","PH502"};
+const uint8_t broadcast[6]={255,255,255,255,255,255};
+Adafruit_SSD1306 d(128,64,&Wire,-1);
+RF24 rf(CE,CSN,4000000);
+WebServer web(80);
+BLECharacteristic *tx=nullptr;
+std::atomic<uint32_t> bleGeneration{0};
+std::atomic<bool> bleLinked{false},advertiseAgain{false};
+uint32_t authenticatedGeneration=0;
+bool authorized=false, displayOK=false,rfOK=false,espOK=false,apOK=false,sound=true,autoRF=true;
+uint32_t rfAt=0,espAt=0,peerAt=0,helloAt=0,probeAt=0,scanUntil=0,rfCheckAt=0;
+uint32_t beepUntil=0,drawAt=0,clockAt=0;
+uint64_t epoch=0; // local wall-clock epoch supplied by phone (UTC + local offset)
+uint32_t sent=0,failed=0,received=0;
+String result="Ready",lastRoute="--",dialRequest="",caller="",phoneEvent="";
+uint32_t callerAt=0,eventId=0;
+String history[5],historyRoute[5],historyTime[5];
+String contacts[5],numbers[5];
+int histCount=0,histIndex=0,contactCount=0,contactIndex=0;
+
+// 32-byte packet, shared by both nodes. All wireless packets are local demo traffic.
+enum Kind:uint8_t {HELLO=1,HELLO_ACK,TEXT,ACK,INVITE,ACCEPT,STATE,GAME_INPUT,QUIT};
+struct __attribute__((packed)) Packet {uint32_t magic,id;uint8_t src,dst,type;uint8_t data[21];};
+static_assert(sizeof(Packet)==32,"RF24 packet size");
+struct Received {Packet p;char route;};
+struct Command {uint32_t generation;char value[128];};
+QueueHandle_t rxQueue=nullptr,cmdQueue=nullptr;
+Packet pending{};
+bool pendingActive=false;
+uint8_t attempt=0;
+uint32_t retryAt=0;
+uint32_t seen[24]={}; uint8_t seenPos=0;
+
+// OLED screens, button events and text editor.
+enum Key:uint8_t {LEFT,UP,RIGHT,DOWN,BACK,SELECT};
+enum Screen:uint8_t {HOME,MENU,QUICK,COMPOSE,INBOX,PHONE,CONTACTS,GAMES,PLAY,LINK,BLE_PAGE,WIFI_PAGE,RF_PAGE,SETTINGS,ABOUT,PINS};
+Screen screen=HOME;
+const char *menus[]={"Quick message","Compose","Inbox","Phone","Contacts","Games","Active Switch","Bluetooth","Wi-Fi","NRF24","Settings","About","Pin Configuration"};
+const Screen screens[]={QUICK,COMPOSE,INBOX,PHONE,CONTACTS,GAMES,LINK,BLE_PAGE,WIFI_PAGE,RF_PAGE,SETTINGS,ABOUT,PINS};
+const int menuN=sizeof(screens)/sizeof(screens[0]);
+const char *quick[]={"Hi","Hello","OK","Thank you","Good morning","Are you there?","Reply please"};
+const char *groups[]={"ABCDEFGHIJ","KLMNOPQRS","TUVWXYZ","0123456789"," .,!?-+@"};
+const char *gameNames[]={"Stickman Arena","2D Racing","Cyber Pong","Tic-Tac-Toe","Car Dodge","Classic Snake"};
+int menuIndex=0,quickIndex=0,gameIndex=0,aboutIndex=0,pinIndex=0,settingIndex=0;
+String editor="";int group=0,letter=0;bool lower=false;
+struct Button {bool raw=false,stable=false;uint32_t changed=0,downAt=0;};
+Button buttons[6];
+
+// Networked games: invite/accept, authoritative host, repeated input + snapshots.
+// 21 bytes exactly: game, coordinates, scores, turn, cursor, board, action ack, end.
+struct __attribute__((packed)) GameState {uint8_t game,x1,y1,x2,y2,bx,by,s1,s2,turn,c1,c2,board[6],actionAck,done,aux;};
+static_assert(sizeof(GameState)==21,"game state payload");
+GameState gs{};
+uint32_t session=0,inviteId=0,inviteAt=0,gameLast=0,gameTick=0,snapshotAt=0,inputAt=0;
+uint8_t inviteGame=0,gameMode=0; // 0 idle 1 inviting 2 host 3 guest 4 solo 5 received invite
+uint8_t localAction=0,hostAction=0,guestAction=0,remoteAction=0,remoteKeys=0;
+uint32_t remoteAt=0;
+bool localQueued=false;
+int vx=2,vy=1,localScore=0,carLane=1,obstacleLane=0,obstacleY=0;
+int snakeX[90],snakeY[90],snakeLen=3,snakeDX=1,snakeDY=0,foodX=12,foodY=5;
+bool soloDone=false;
+
+// Explicit declarations for the Arduino sketch preprocessor.
+bool elapsed(uint32_t at,uint32_t ms);
+bool recent(uint32_t at,uint32_t ms);
+uint32_t newId();
+String routeName(char r);
+bool online();
+void buzz(uint32_t ms=60);
+String clockStr(bool full=false);
+String clean(const String &s,int limit);
+bool numberOK(const String &s);
+bool bleAuthed();
+void notifyPhone(const String &s);
+void addHistory(const String &s,const String &r);
+Packet makePacket(uint8_t type,uint32_t id=0);
+void rxNow(const esp_now_recv_info_t*,const uint8_t *bytes,int len);
+bool startNow();
+bool startRF();
+bool sendRF(const Packet &p);
+bool sendNow(const Packet &p);
+void sendOn(const Packet &p,char r);
+void sendGame(const Packet &p);
+void startDiscovery();
+void queueText(String s);
+void serviceTransport();
+uint8_t boardGet(int i);
+void boardSet(int i,uint8_t v);
+uint8_t winner();
+uint8_t held();
+void beginMatch(uint8_t g);
+void stateSend();
+void gameQuit();
+void invite(uint8_t g);
+void acceptInvite();
+void applyTic(uint8_t who,uint8_t action);
+void stepCursor(uint8_t &c,uint8_t k);
+void moveStick(uint8_t &x,uint8_t &y,uint8_t k);
+void hostStep();
+void placeFood();
+void startSolo(int g);
+void soloStep();
+void serviceGame();
+void processPacket(Packet p,char route);
+void startBLE();
+void setClock(String s);
+void setCaller(String s);
+void saveContact(String name,String num);
+void requestDial(String number);
+void serviceBLE();
+String jsonEscape(String s);
+bool webAuth();
+void webStatus();
+void webCommand();
+void startWiFi();
+void openPage(Screen p);
+void editKey(Key k,bool longPress);
+void handleKey(Key k,bool hold);
+void readButtons();
+void textAt(int x,int y,String s,int size=1);
+void header(const String &s);
+void footer(String s);
+void listDraw(const char *const *items,int n,int index);
+void stick(int x,int y,bool active);
+void car(int x,int y);
+void gameDraw();
+void render();
+void bootLogo(String step,int percent);
+void setup();
+void loop();
+
+// Common helpers.
+bool elapsed(uint32_t at,uint32_t ms){return (uint32_t)(millis()-at)>=ms;}
+bool recent(uint32_t at,uint32_t ms){return at!=0&&!elapsed(at,ms);}
+uint32_t newId(){uint32_t n=esp_random();return n?n:1;}
+String routeName(char r){return r=='R'?"NRF24":"ESP-NOW";}
+bool online(){return recent(peerAt,6500);}
+void buzz(uint32_t ms){if(sound)beepUntil=millis()+ms;}
+String clockStr(bool full){if(!epoch)return "--:--";time_t t=(time_t)(epoch+(uint32_t)(millis()-clockAt)/1000);struct tm tmv;gmtime_r(&t,&tmv);char b[16];strftime(b,sizeof b,full?"%H:%M:%S":"%H:%M",&tmv);return String(b);}
+String clean(const String &s,int limit){String o;for(unsigned i=0;i<s.length()&&(int)o.length()<limit;i++){char c=s[i];if(c>=32&&c<=126)o+=c;}return o;}
+bool numberOK(const String &s){int n=0;for(unsigned i=0;i<s.length();i++){if(i==0&&s[i]=='+')continue;if(!isDigit(s[i]))return false;n++;}return n>=3&&n<=15&&s.length()<=16;}
+bool bleAuthed(){return bleLinked.load()&&authorized&&authenticatedGeneration==bleGeneration.load();}
+void notifyPhone(const String &s){if(!bleAuthed()||!tx)return; // newline-framed, <=20-byte ATT chunks
+ String line=s+"\n";for(unsigned i=0;i<line.length();i+=20){String part=line.substring(i,i+20);tx->setValue(part);tx->notify();}}
+void addHistory(const String &s,const String &r){for(int i=4;i>0;i--){history[i]=history[i-1];historyRoute[i]=historyRoute[i-1];historyTime[i]=historyTime[i-1];}history[0]=s;historyRoute[0]=r;historyTime[0]=clockStr();if(histCount<5)histCount++;histIndex=0;received++;buzz(160);if(gameMode==0&&caller.isEmpty())screen=INBOX;notifyPhone("MSG:"+s);}
+Packet makePacket(uint8_t type,uint32_t id){Packet p{};p.magic=MAGIC;p.id=id?id:newId();p.src=NODE_ID;p.dst=PEER_ID;p.type=type;return p;}
+
+// Radio drivers. Both APs and ESP-NOW use channel 6, no router necessary.
+void rxNow(const esp_now_recv_info_t*,const uint8_t *bytes,int len){if(len!=sizeof(Packet)||!rxQueue)return;Received r{};memcpy(&r.p,bytes,sizeof(Packet));r.route='E';xQueueSend(rxQueue,&r,0);}
+bool startNow(){if(esp_now_init()!=ESP_OK)return false;if(esp_now_register_recv_cb(rxNow)!=ESP_OK){esp_now_deinit();return false;}esp_now_peer_info_t p{};memcpy(p.peer_addr,broadcast,6);p.channel=WIFI_CH;p.ifidx=WIFI_IF_STA;p.encrypt=false;if(esp_now_add_peer(&p)!=ESP_OK){esp_now_deinit();return false;}return true;}
+bool startRF(){if(!rf.begin(&SPI)||!rf.isChipConnected())return false;rf.setChannel(NRF_CH);rf.setPALevel(RF24_PA_LOW);rf.setDataRate(RF24_250KBPS);rf.setCRCLength(RF24_CRC_16);rf.setAutoAck(true);rf.setRetries(2,3);rf.disableDynamicPayloads();rf.setPayloadSize(32);rf.openWritingPipe(airAddr[PEER_ID-1]);rf.openReadingPipe(1,airAddr[NODE_ID-1]);rf.startListening();return true;}
+bool sendRF(const Packet &p){if(!rfOK||!autoRF)return false;rf.stopListening();bool ok=rf.write(&p,sizeof p);rf.startListening();return ok;}
+bool sendNow(const Packet &p){return espOK&&esp_now_send(broadcast,(const uint8_t*)&p,sizeof p)==ESP_OK;}
+void sendOn(const Packet &p,char r){if(r=='R'&&sendRF(p))return;sendNow(p);}
+void sendGame(const Packet &p){if(espOK){sendNow(p);if(recent(espAt,1800))return;}if(rfOK&&autoRF)sendRF(p);}
+void startDiscovery(){scanUntil=millis()+10000;helloAt=millis()-4000;probeAt=millis()-4000;result="Discovering...";if(!espOK)espOK=startNow();if(!rfOK&&autoRF)rfOK=startRF();}
+void queueText(String s){s=clean(s,20);if(s.isEmpty()){result="Empty message";return;}if(pendingActive){result="Previous msg busy";return;}pending=makePacket(TEXT);memcpy(pending.data,s.c_str(),s.length());pendingActive=true;attempt=0;retryAt=millis();result="Sending...";screen=HOME;}
+void serviceTransport(){uint32_t now=millis();if(result=="Discovering..."&&(int32_t)(scanUntil-now)<=0)result="Peer offline";if(rfOK&&autoRF){for(int i=0;i<5&&rf.available();i++){Received r{};rf.read(&r.p,32);r.route='R';xQueueSend(rxQueue,&r,0);}}
+ if(elapsed(rfCheckAt,10000)&&!pendingActive&&gameMode==0){rfCheckAt=now;if(rfOK&&!rf.isChipConnected()){rfOK=false;rfAt=0;}if(autoRF&&!rfOK)rfOK=startRF();}
+ if(elapsed(helloAt,((int32_t)(scanUntil-now)>0)?350+NODE_ID*65:1900+NODE_ID*137)){helloAt=now;sendNow(makePacket(HELLO));}
+ if(autoRF&&rfOK&&gameMode==0&&elapsed(probeAt,((int32_t)(scanUntil-now)>0)?750+NODE_ID*99:3200+NODE_ID*171)){probeAt=now;sendRF(makePacket(HELLO));}
+ if(!pendingActive||(int32_t)(now-retryAt)<0)return;
+ if(attempt>=5){pendingActive=false;failed++;result="Delivery failed";buzz(300);notifyPhone("FAIL");return;}
+ bool nrfSent=false;if(attempt==0&&autoRF&&rfOK)nrfSent=sendRF(pending);
+ if(!nrfSent)sendNow(pending);
+ if(attempt>=2&&rfOK&&autoRF&&!recent(espAt,6500))sendRF(pending);
+ attempt++;retryAt=now+450+NODE_ID*43;
+}
+
+// Game utilities. P1=host; P2=guest; game transport independent of mobile BLE.
+uint8_t boardGet(int i){return (gs.board[i/2]>>((i%2)*4))&15;}
+void boardSet(int i,uint8_t v){int sh=(i%2)*4;gs.board[i/2]=(gs.board[i/2]&~(15<<sh))|(v<<sh);}
+uint8_t winner(){const uint8_t lines[][3]={{0,1,2},{3,4,5},{6,7,8},{0,3,6},{1,4,7},{2,5,8},{0,4,8},{2,4,6}};for(auto &l:lines){uint8_t a=boardGet(l[0]);if(a&&a==boardGet(l[1])&&a==boardGet(l[2]))return a;}for(int i=0;i<9;i++)if(!boardGet(i))return 0;return 3;}
+uint8_t held(){uint8_t k=0;for(int i=0;i<4;i++)if(buttons[i].stable)k|=1<<i;return k;}
+void beginMatch(uint8_t g){gs={};gs.game=g;gs.x1=20;gs.x2=108;gs.y1=gs.y2=34;gs.bx=64;gs.by=34;gs.turn=1;gs.c1=0;gs.c2=4;vx=2;vy=1;localAction=hostAction=guestAction=remoteAction=remoteKeys=0;localQueued=false;gameTick=snapshotAt=inputAt=remoteAt=millis();gameLast=millis();screen=PLAY;}
+void stateSend(){Packet p=makePacket(STATE,session);memcpy(p.data,&gs,21);sendGame(p);}
+void gameQuit(){if((gameMode>=1&&gameMode<=3)||gameMode==5){Packet p=makePacket(QUIT,gameMode==5?inviteId:session);sendGame(p);sendGame(p);}gameMode=0;session=0;screen=GAMES;}
+void invite(uint8_t g){if(!online()){result="Peer offline";screen=LINK;startDiscovery();return;}gameIndex=g;session=newId();gameMode=1;inviteAt=millis();snapshotAt=millis()-1000;screen=PLAY;}
+void acceptInvite(){session=inviteId;gameIndex=inviteGame;beginMatch(gameIndex);gameMode=3;Packet p=makePacket(ACCEPT,session);p.data[0]=gameIndex;sendGame(p);}
+void applyTic(uint8_t who,uint8_t action){if(!action||gs.done||gs.turn!=who)return;int i=who==1?gs.c1:gs.c2;if(i<9&&!boardGet(i)){boardSet(i,who);gs.done=winner();if(!gs.done)gs.turn=3-who;}}
+void stepCursor(uint8_t &c,uint8_t k){int x=c%3,y=c/3;if(k&1)x--;if(k&2)y--;if(k&4)x++;if(k&8)y++;c=(uint8_t)(constrain(y,0,2)*3+constrain(x,0,2));}
+void moveStick(uint8_t &x,uint8_t &y,uint8_t k){x=constrain((int)x+((k&4)?2:0)-((k&1)?2:0),7,120);y=constrain((int)y+((k&8)?2:0)-((k&2)?2:0),25,56);}
+void hostStep(){uint8_t k1=held(),k2=recent(remoteAt,700)?remoteKeys:0;bool a1=localAction!=hostAction,a2=remoteAction!=guestAction;hostAction=localAction;guestAction=remoteAction;gs.actionAck=guestAction;
+ if(gs.done)return;
+ if(gs.game==0){moveStick(gs.x1,gs.y1,k1);moveStick(gs.x2,gs.y2,k2);if(gs.aux)gs.aux--;if(!gs.aux&&abs((int)gs.x1-gs.x2)<19&&abs((int)gs.y1-gs.y2)<12&&(a1||a2)){if(a1)gs.s1++;if(a2)gs.s2++;gs.aux=8;gs.x1=20;gs.x2=108;if(gs.s1>=5||gs.s2>=5)gs.done=gs.s1==gs.s2?3:(gs.s1>gs.s2?1:2);}}
+ else if(gs.game==1){ // two-lane progress race; alternate boost taps, avoid lane markers
+  if(k1&1)gs.y1=27;if(k1&4)gs.y1=43;if(k2&1)gs.y2=27;if(k2&4)gs.y2=43;
+  gs.x1=min(118,(int)gs.x1+((k1&2)?1:0)+(a1?4:0));gs.x2=min(118,(int)gs.x2+((k2&2)?1:0)+(a2?4:0));
+  if(gs.x1>=118||gs.x2>=118)gs.done=(gs.x1==gs.x2)?3:(gs.x1>gs.x2?1:2);
+ }else if(gs.game==2){gs.y1=constrain((int)gs.y1+((k1&8)?3:0)-((k1&2)?3:0),25,52);gs.y2=constrain((int)gs.y2+((k2&8)?3:0)-((k2&2)?3:0),25,52);int x=gs.bx+vx,y=gs.by+vy;if(y<=15||y>=61){vy=-vy;y=constrain(y,15,61);}if(x<=9&&vx<0&&abs(y-gs.y1)<=10){vx=2;x=9;}if(x>=118&&vx>0&&abs(y-gs.y2)<=10){vx=-2;x=118;}if(x<=1||x>=126){if(x<=1)gs.s2++;else gs.s1++;x=64;y=35;vx=-vx;if(gs.s1>=5||gs.s2>=5)gs.done=gs.s1>gs.s2?1:2;}gs.bx=x;gs.by=y;
+ }else{if(gs.aux++%3==0){stepCursor(gs.c1,k1);stepCursor(gs.c2,k2);}if(a1)applyTic(1,1);if(a2)applyTic(2,1);}
+}
+void placeFood(){for(int i=0;i<150;i++){int x=random(0,24),y=random(0,9);bool ok=true;for(int j=0;j<snakeLen;j++)if(x==snakeX[j]&&y==snakeY[j])ok=false;if(ok){foodX=x;foodY=y;return;}}soloDone=true;}
+void startSolo(int g){gameIndex=g;gameMode=4;screen=PLAY;localScore=0;soloDone=false;gameTick=millis();carLane=1;obstacleLane=random(0,3);obstacleY=14;snakeLen=3;snakeDX=1;snakeDY=0;for(int i=0;i<3;i++){snakeX[i]=8-i;snakeY[i]=4;}placeFood();}
+void soloStep(){if(soloDone)return;if(gameIndex==4){obstacleY+=3;if(obstacleY>=43&&obstacleY<=57&&carLane==obstacleLane){soloDone=true;buzz(200);}if(obstacleY>64){localScore++;obstacleY=14;obstacleLane=random(0,3);}}else{int x=snakeX[0]+snakeDX,y=snakeY[0]+snakeDY;bool eat=x==foodX&&y==foodY;if(x<0||x>=24||y<0||y>=9){soloDone=true;return;}int n=snakeLen-(eat?0:1);for(int i=0;i<n;i++)if(snakeX[i]==x&&snakeY[i]==y){soloDone=true;return;}if(eat&&snakeLen<90){snakeLen++;localScore+=10;}for(int i=snakeLen-1;i>0;i--){snakeX[i]=snakeX[i-1];snakeY[i]=snakeY[i-1];}snakeX[0]=x;snakeY[0]=y;if(eat){if(snakeLen==90)soloDone=true;else placeFood();}}}
+void serviceGame(){uint32_t now=millis();if(gameMode==1){if(elapsed(inviteAt,18000)){gameMode=0;result="Invite timed out";screen=GAMES;return;}if(elapsed(snapshotAt,700)){snapshotAt=now;Packet p=makePacket(INVITE,session);p.data[0]=gameIndex;sendGame(p);}}
+ else if(gameMode==5){if(elapsed(inviteAt,20000)){gameMode=0;screen=GAMES;}}
+ else if(gameMode==2){if(elapsed(gameLast,8000)){gameQuit();result="Peer lost";return;}if(elapsed(gameTick,65)){gameTick=now;hostStep();}if(elapsed(snapshotAt,100)){snapshotAt=now;stateSend();}}
+ else if(gameMode==3){if(elapsed(gameLast,8000)){gameQuit();result="Peer lost";return;}if(elapsed(inputAt,100)){inputAt=now;Packet p=makePacket(GAME_INPUT,session);p.data[0]=held();p.data[1]=localAction;sendGame(p);}}
+ else if(gameMode==4&&elapsed(gameTick,gameIndex==4?(uint32_t)max(55,115-localScore*2):150)){gameTick=now;soloStep();}}
+
+void processPacket(Packet p,char route){if(p.magic!=MAGIC||p.src!=PEER_ID||p.dst!=NODE_ID||!p.id||p.type<HELLO||p.type>QUIT)return;peerAt=millis();if(result=="Discovering...")result="Peer connected";if(route=='R')rfAt=peerAt;else espAt=peerAt;
+ if(p.type==HELLO){sendOn(makePacket(HELLO_ACK,p.id),route);return;}if(p.type==HELLO_ACK)return;
+ if(p.type==TEXT){bool duplicate=false;for(uint32_t n:seen)if(n==p.id)duplicate=true;Packet a=makePacket(ACK,p.id);a.data[0]=route;sendOn(a,route);if(!duplicate){seen[seenPos++%24]=p.id;p.data[20]=0;String msg=clean(String((char*)p.data),20);if(!msg.isEmpty())addHistory(msg,routeName(route));}return;}
+ if(p.type==ACK){if(pendingActive&&pending.id==p.id){pendingActive=false;sent++;lastRoute=routeName(p.data[0]=='R'?'R':'E');result="Delivered "+lastRoute;buzz(90);notifyPhone("ACK:"+lastRoute);}return;}
+ if(p.type==INVITE&&p.data[0]<4){if(gameMode==3&&p.id==session){Packet a=makePacket(ACCEPT,session);a.data[0]=gameIndex;sendGame(a);return;}if(gameMode==1&&NODE_ID==1)return;if(gameMode==0||gameMode==1||gameMode==5){if(gameMode!=5||inviteId!=p.id){inviteAt=millis();buzz(180);}inviteId=p.id;inviteGame=p.data[0];gameMode=5;screen=PLAY;}return;}
+ if(p.type==QUIT&&gameMode==5&&p.id==inviteId){gameMode=0;screen=GAMES;return;}if(p.id!=session||!session)return;
+ if(p.type==ACCEPT&&gameMode==1&&p.data[0]==gameIndex){beginMatch(gameIndex);if(gameIndex==1){gs.x1=gs.x2=8;gs.y1=27;gs.y2=43;}gameMode=2;stateSend();}
+ else if(p.type==STATE&&gameMode==3){GameState temp{};memcpy(&temp,p.data,21);if(temp.game==gameIndex&&temp.game<4&&temp.c1<9&&temp.c2<9){gs=temp;gameLast=millis();if(gs.actionAck==localAction)localQueued=false;}}
+ else if(p.type==GAME_INPUT&&gameMode==2){remoteKeys=p.data[0]&15;remoteAction=p.data[1];remoteAt=gameLast=millis();}
+ else if(p.type==QUIT&&(gameMode==2||gameMode==3||gameMode==1)){gameMode=0;session=0;screen=GAMES;result="Peer left";}}
+
+// BLE GATT. Authentication is app-level, not an 8-digit Bluetooth pairing code.
+class ServerCB:public BLEServerCallbacks{void onConnect(BLEServer*) override{bleGeneration.fetch_add(1);bleLinked.store(true);}void onDisconnect(BLEServer*) override{bleLinked.store(false);bleGeneration.fetch_add(1);advertiseAgain.store(true);}};
+class RxCB:public BLECharacteristicCallbacks{void onWrite(BLECharacteristic *c) override{if(!cmdQueue)return;String s=c->getValue();if(s.length()==0||s.length()>127)return;Command m{};m.generation=bleGeneration.load();s.toCharArray(m.value,sizeof m.value);xQueueSend(cmdQueue,&m,0);}};
+void startBLE(){BLEDevice::init(BLE_NAME);BLEDevice::setMTU(185);BLEServer *s=BLEDevice::createServer();s->setCallbacks(new ServerCB());BLEService *svc=s->createService(SERVICE);tx=svc->createCharacteristic(BLE_TX_UUID,BLECharacteristic::PROPERTY_NOTIFY);tx->addDescriptor(new BLE2902());tx->setValue("AUTH REQUIRED");BLECharacteristic *rx=svc->createCharacteristic(BLE_RX_UUID,BLECharacteristic::PROPERTY_WRITE);rx->setCallbacks(new RxCB());svc->start();BLEAdvertising *adv=BLEDevice::getAdvertising();adv->addServiceUUID(SERVICE);adv->setScanResponse(true);BLEDevice::startAdvertising();}
+void setClock(String s){char *end=nullptr;uint64_t t=strtoull(s.c_str(),&end,10);if(end&&*end==0&&t>=1700000000ULL&&t<4102444800ULL){epoch=t;clockAt=millis();}}
+void setCaller(String s){caller=clean(s,48);callerAt=millis();if(!caller.isEmpty())buzz(500);}
+void saveContact(String name,String num){if(!numberOK(num)||name.isEmpty())return;for(int i=0;i<contactCount;i++)if(numbers[i]==num){contacts[i]=clean(name,20);return;}if(contactCount==5){for(int i=1;i<5;i++){contacts[i-1]=contacts[i];numbers[i-1]=numbers[i];}contactCount=4;}contacts[contactCount]=clean(name,20);numbers[contactCount++]=num;}
+void requestDial(String number){if(!numberOK(number)){result="Invalid number";return;}dialRequest=number;phoneEvent="DIAL:"+number;eventId++;notifyPhone(phoneEvent);result="Confirm on phone";screen=HOME;}
+void serviceBLE(){if(advertiseAgain.exchange(false)&&!bleLinked.load()){authorized=false;if(tx)tx->setValue("AUTH REQUIRED");BLEDevice::startAdvertising();}Command m{};for(int i=0;i<6&&xQueueReceive(cmdQueue,&m,0)==pdTRUE;i++){if(!bleLinked.load()||m.generation!=bleGeneration.load())continue;String s=m.value;s.trim();if(s.startsWith("AUTH:")){authorized=s.substring(5)==BLE_PASS;authenticatedGeneration=m.generation;if(authorized)notifyPhone("AUTH:OK");else if(tx){tx->setValue("AUTH:FAIL\n");tx->notify();}continue;}if(!bleAuthed())continue;if(s.startsWith("TIME:"))setClock(s.substring(5));else if(s.startsWith("MSG:"))queueText(s.substring(4));else if(s.startsWith("LOCAL:"))addHistory(clean(s.substring(6),20),"PHONE");else if(s.startsWith("CALL:"))setCaller(s.substring(5));else if(s=="ENDCALL")caller="";else if(s.startsWith("CONTACT:")){int i=s.indexOf('|',8);if(i>8)saveContact(s.substring(8,i),s.substring(i+1));}else if(s=="STATUS")notifyPhone(String("PEER:")+(online()?"ON":"OFF"));}}
+
+// Authenticated local dashboard; phone browser syncs local time and can confirm tel:.
+String jsonEscape(String s){String o;for(unsigned i=0;i<s.length();i++){char c=s[i];if(c=='"'||c=='\\')o+='\\';if(c>=32&&c<=126)o+=c;}return o;}
+bool webAuth(){if(web.authenticate(WEB_USER,WEB_PASS))return true;web.requestAuthentication();return false;}
+const char DASH[] PROGMEM=R"HTML(<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>PocketHub</title><style>body{background:#101820;color:#f1f7ff;font:16px system-ui;max-width:500px;margin:auto;padding:22px}h1{letter-spacing:3px}section{background:#1c2835;padding:16px;margin:12px 0;border-radius:18px}input,button,a{font:inherit;padding:11px;border-radius:9px;margin:5px 0}input{width:90%}button,a{background:#d6f8ee;color:#14252a;border:0;display:inline-block;text-decoration:none}pre{white-space:pre-wrap}</style></head><body><h1>POCKETHUB</h1><section><b id="node">Connecting</b><pre id="status"></pre><button onclick="post('scan','1')">Active Switch</button></section><section>Message peer<input id="msg" maxlength="20"><button onclick="post('msg',document.getElementById('msg').value)">Send</button><pre id="inbox"></pre></section><section>Message this device<input id="local" maxlength="20"><button onclick="post('local',document.getElementById('local').value)">Send to OLED</button></section><section>Dial request <span id="dial"></span><br><a id="call" hidden>Open phone dialer</a><button onclick="post('clear','1')">Dismiss</button></section><section>Save contact<input id="name" maxlength="20" placeholder="Name"><input id="num" placeholder="Number"><button onclick="post('contact',document.getElementById('name').value+'|'+document.getElementById('num').value)">Save</button></section><section>Manual call alert (demo)<input id="who" placeholder="Caller name"><button onclick="post('caller',document.getElementById('who').value)">Show alert</button><button onclick="post('caller','')">End alert</button></section><script>const $=id=>document.getElementById(id);async function post(k,v){try{let r=await fetch('/api/cmd',{method:'POST',body:new URLSearchParams({k,v})});if(!r.ok)throw Error(r.status);await poll()}catch(e){document.querySelector('#status').textContent='Disconnected'}}async function poll(){try{let s=await(await fetch('/api/status',{cache:'no-store'})).json();$('node').textContent='NODE '+s.node;$('status').textContent='Peer: '+s.peer+'\nNRF24: '+s.nrf+'\nESP-NOW: '+s.esp+'\n'+s.result+'\nClock: '+s.time;$('inbox').textContent=s.inbox;$('dial').textContent=s.dial;let a=document.querySelector('#call');a.hidden=!s.dial;if(s.dial)a.href='tel:'+s.dial;else a.removeAttribute('href')}catch(e){document.querySelector('#status').textContent='Disconnected'}}function sync(){post('time',String(Math.floor(Date.now()/1000)-new Date().getTimezoneOffset()*60))}sync();setInterval(sync,60000);setInterval(poll,1200)</script></body></html>)HTML";
+void webStatus(){if(!webAuth())return;String j="{\"node\":"+String(NODE_ID)+",\"peer\":\""+(online()?"ONLINE":"OFFLINE")+"\",\"nrf\":\""+(!autoRF?"DISABLED":!rfOK?"OFFLINE":recent(rfAt,6500)?"LINK OK":"SPI OK / no peer")+"\",\"esp\":\""+(recent(espAt,6500)?"LINK OK":espOK?"READY":"OFFLINE")+"\",\"result\":\""+jsonEscape(result)+"\",\"time\":\""+clockStr()+"\",\"inbox\":\""+jsonEscape(histCount?history[0]:"")+"\",\"dial\":\""+jsonEscape(dialRequest)+"\"}";web.sendHeader("Cache-Control","no-store");web.send(200,"application/json",j);}
+void webCommand(){if(!webAuth())return;String k=web.arg("k"),v=web.arg("v");if(v.length()>127){web.send(400,"text/plain","Too long");return;}if(k=="msg")queueText(v);else if(k=="local")addHistory(clean(v,20),"WEB");else if(k=="time")setClock(v);else if(k=="scan")startDiscovery();else if(k=="caller")setCaller(v);else if(k=="clear")dialRequest="";else if(k=="contact"){int i=v.indexOf('|');if(i>0)saveContact(v.substring(0,i),v.substring(i+1));}else{web.send(400,"text/plain","Unknown");return;}web.send(200,"text/plain","OK");}
+void startWiFi(){WiFi.mode(WIFI_AP_STA);WiFi.setAutoReconnect(false);WiFi.disconnect(false,false);apOK=WiFi.softAP(WIFI_NAME,WIFI_PASS,WIFI_CH,false,2);esp_wifi_set_channel(WIFI_CH,WIFI_SECOND_CHAN_NONE);web.on("/",HTTP_GET,[]{if(webAuth())web.send_P(200,"text/html",DASH);});web.on("/api/status",HTTP_GET,webStatus);web.on("/api/cmd",HTTP_POST,webCommand);web.begin();}
+
+// Button navigation. Short SELECT inserts characters; hold SELECT sends/dials.
+// Hold UP opens symbols; hold LEFT toggles case; hold BACK clears editor.
+void openPage(Screen p){screen=p;if(p==COMPOSE||p==PHONE){editor="";group=p==PHONE?3:0;letter=0;}if(p==LINK)startDiscovery();if(p==ABOUT)aboutIndex=0;if(p==PINS)pinIndex=0;}
+void editKey(Key k,bool longPress){bool phone=screen==PHONE;int limit=phone?16:20;
+ if(k==BACK){if(longPress){editor="";return;}if(editor.length())editor.remove(editor.length()-1);else screen=MENU;return;}
+ if(k==SELECT){if(longPress){if(phone)requestDial(editor);else queueText(editor);return;}char c=phone?"0123456789+"[letter%11]:groups[group][letter];if(lower&&!phone)c=tolower(c);if((int)editor.length()<limit&&(!phone||c!='+'||editor.isEmpty()))editor+=c;return;}
+ if(phone){if(k==UP||k==RIGHT||k==DOWN)letter=(letter+1)%11;else if(k==LEFT)letter=(letter+10)%11;return;}
+ if(longPress&&k==UP){group=4;letter=0;return;}if(longPress&&k==LEFT){lower=!lower;return;}
+ if(k<=DOWN){int g=(int)k;if(group==g)letter=(letter+1)%strlen(groups[g]);else{group=g;letter=0;}}}
+void handleKey(Key k,bool hold){if(!caller.isEmpty()){if(k==BACK||k==SELECT){caller="";return;}return;}if(screen==COMPOSE||screen==PHONE){editKey(k,hold);return;}if(hold)return;buzz(25);
+ if(screen==PLAY){if(k==BACK){gameQuit();return;}if(gameMode==5&&k==SELECT){acceptInvite();return;}if(gameMode==4){if(soloDone&&k==SELECT){startSolo(gameIndex);return;}if(gameIndex==4){if(k==LEFT)carLane=max(0,carLane-1);if(k==RIGHT)carLane=min(2,carLane+1);}else{if(k==LEFT&&snakeDX!=1){snakeDX=-1;snakeDY=0;}if(k==RIGHT&&snakeDX!=-1){snakeDX=1;snakeDY=0;}if(k==UP&&snakeDY!=1){snakeDX=0;snakeDY=-1;}if(k==DOWN&&snakeDY!=-1){snakeDX=0;snakeDY=1;}}return;}
+  if(k==SELECT&&(gameMode==2||gameMode==3)){if(gs.done){gameQuit();return;}if(gameMode==2){if(localAction==hostAction)localAction++;}else if(!localQueued){localAction++;localQueued=true;}}return;}
+ if(k==BACK){screen=screen==MENU?HOME:screen==HOME?HOME:MENU;return;}
+ int delta=(k==UP||k==LEFT)?-1:(k==DOWN||k==RIGHT)?1:0;
+ switch(screen){case HOME:if(k==SELECT)screen=MENU;else if(k==RIGHT){screen=QUICK;}else if(k==LEFT){screen=INBOX;}else if(k==DOWN)openPage(LINK);break;
+ case MENU:if(delta)menuIndex=(menuIndex+menuN+delta)%menuN;if(k==SELECT)openPage(screens[menuIndex]);break;
+ case QUICK:if(delta)quickIndex=(quickIndex+7+delta)%7;if(k==SELECT)queueText(quick[quickIndex]);break;
+ case INBOX:if(delta&&histCount)histIndex=(histIndex+histCount+delta)%histCount;if(k==SELECT)screen=QUICK;break;
+ case CONTACTS:if(delta&&contactCount)contactIndex=(contactIndex+contactCount+delta)%contactCount;if(k==SELECT&&contactCount)requestDial(numbers[contactIndex]);break;
+ case GAMES:if(delta)gameIndex=(gameIndex+6+delta)%6;if(k==SELECT){if(gameIndex<4)invite(gameIndex);else startSolo(gameIndex);}break;
+ case LINK:if(k==SELECT)startDiscovery();break;
+ case RF_PAGE:if(k==SELECT){if(!rfOK&&autoRF)rfOK=startRF();startDiscovery();}break;
+ case SETTINGS:if(delta)settingIndex=(settingIndex+2+delta)%2;if(k==SELECT){if(settingIndex==0){sound=!sound;if(!sound)beepUntil=0;}else{autoRF=!autoRF;if(!autoRF){rfAt=0;if(rfOK)rf.stopListening();}else{rfOK=startRF();startDiscovery();}}}break;
+ case ABOUT:if(delta)aboutIndex=(aboutIndex+3+delta)%3;if(k==SELECT){screen=PINS;pinIndex=0;}break;
+ case PINS:if(delta)pinIndex=(pinIndex+3+delta)%3;break;
+ default:break;}}
+void readButtons(){uint32_t now=millis();for(int i=0;i<6;i++){Button &b=buttons[i];bool raw=digitalRead(pins[i])==LOW;if(raw!=b.raw){b.raw=raw;b.changed=now;}if(b.stable!=raw&&elapsed(b.changed,25)){b.stable=raw;if(raw){b.downAt=now;if(screen==PLAY&&i<4)handleKey((Key)i,false);}else if(!(screen==PLAY&&i<4)){handleKey((Key)i,(uint32_t)(now-b.downAt)>=650);}}}}
+
+// OLED graphics, no external images.
+void textAt(int x,int y,String s,int size){d.setTextSize(size);d.setTextColor(SSD1306_WHITE);d.setCursor(x,y);d.print(s);}
+void header(const String &s){d.fillRect(0,0,128,11,SSD1306_WHITE);d.setTextSize(1);d.setTextColor(SSD1306_BLACK);d.setCursor(3,2);d.print(s);d.setCursor(110,2);d.print("N"+String(NODE_ID));d.setTextColor(SSD1306_WHITE);}
+void footer(String s){d.drawFastHLine(0,54,128,SSD1306_WHITE);textAt(2,56,s.substring(0,21));}
+void listDraw(const char *const *items,int n,int index){int first=constrain(index-1,0,max(0,n-4));for(int j=0;j<4&&first+j<n;j++){int i=first+j,y=12+j*10;if(i==index){d.fillRoundRect(0,y,123,10,2,SSD1306_WHITE);d.setTextColor(SSD1306_BLACK);d.setTextSize(1);d.setCursor(3,y+1);d.print(items[i]);d.setTextColor(SSD1306_WHITE);}else textAt(3,y+1,items[i]);}d.drawFastVLine(126,12,40,SSD1306_WHITE);int h=max(4,40*min(4,n)/n);d.fillRect(124,12+(40-h)*index/max(1,n-1),4,h,SSD1306_WHITE);}
+void stick(int x,int y,bool active){d.drawCircle(x,y-13,4,SSD1306_WHITE);d.drawLine(x,y-9,x,y-2,SSD1306_WHITE);d.drawLine(x-6,y-6,x+6,y-6,SSD1306_WHITE);d.drawLine(x,y-2,x-4,y+4,SSD1306_WHITE);d.drawLine(x,y-2,x+4,y+4,SSD1306_WHITE);if(active)d.drawFastHLine(x-5,y+7,11,SSD1306_WHITE);}
+void car(int x,int y){d.drawRoundRect(x,y,12,15,2,SSD1306_WHITE);d.drawRect(x+2,y+3,8,5,SSD1306_WHITE);d.drawFastVLine(x-1,y+3,4,SSD1306_WHITE);d.drawFastVLine(x+12,y+3,4,SSD1306_WHITE);d.drawFastVLine(x-1,y+10,4,SSD1306_WHITE);d.drawFastVLine(x+12,y+10,4,SSD1306_WHITE);}
+void gameDraw(){if(gameMode==1||gameMode==5){header(gameMode==1?"INVITATION":"GAME INVITE");textAt(2,18,gameNames[gameMode==1?gameIndex:inviteGame]);textAt(2,34,gameMode==1?"Waiting for peer...":"SELECT to accept");footer("BACK Cancel");return;}if(gameMode==4){header(gameNames[gameIndex]);textAt(91,14,String(localScore));if(gameIndex==4){d.drawFastVLine(32,12,52,SSD1306_WHITE);d.drawFastVLine(96,12,52,SSD1306_WHITE);for(int y=14;y<64;y+=10){d.drawFastVLine(53,y,4,SSD1306_WHITE);d.drawFastVLine(74,y,4,SSD1306_WHITE);}car(37+carLane*21,48);car(37+obstacleLane*21,obstacleY);}else{d.drawRect(2,16,124,47,SSD1306_WHITE);for(int i=0;i<snakeLen;i++)d.fillRect(4+snakeX[i]*5,18+snakeY[i]*5,4,4,SSD1306_WHITE);d.drawRect(4+foodX*5,18+foodY*5,4,4,SSD1306_WHITE);}if(soloDone){d.fillRect(12,25,104,29,SSD1306_BLACK);d.drawRect(12,25,104,29,SSD1306_WHITE);textAt(23,29,"GAME OVER");textAt(17,42,"SELECT retry");}return;}
+ header(gameNames[gs.game]);bool host=gameMode==2;
+ if(gs.game==0){textAt(2,13,String(gs.s1));textAt(116,13,String(gs.s2));textAt(45,13,"TAG 5");stick(gs.x1,gs.y1,host);stick(gs.x2,gs.y2,!host);d.drawFastHLine(0,63,128,SSD1306_WHITE);}
+ else if(gs.game==1){textAt(4,13,"UP+SELECT BOOST");d.drawFastHLine(0,36,128,SSD1306_WHITE);d.drawFastVLine(122,24,40,SSD1306_WHITE);d.fillRoundRect(max(0,(int)gs.x1-7),23,8,7,2,SSD1306_WHITE);d.drawRoundRect(max(0,(int)gs.x2-7),43,8,7,2,SSD1306_WHITE);textAt(2,56,host?"You: top":"You: bottom");}
+ else if(gs.game==2){textAt(47,12,String(gs.s1)+" : "+String(gs.s2));for(int y=20;y<64;y+=7)d.drawFastVLine(64,y,3,SSD1306_WHITE);d.fillRect(4,gs.y1-9,3,19,SSD1306_WHITE);d.fillRect(121,gs.y2-9,3,19,SSD1306_WHITE);d.fillCircle(gs.bx,gs.by,2,SSD1306_WHITE);}
+ else{for(int i=1;i<3;i++){d.drawFastVLine(42+i*16,14,48,SSD1306_WHITE);d.drawFastHLine(42,14+i*16,48,SSD1306_WHITE);}int c=host?gs.c1:gs.c2;d.drawRect(43+(c%3)*16,15+(c/3)*16,14,14,SSD1306_WHITE);for(int i=0;i<9;i++){int x=50+(i%3)*16,y=22+(i/3)*16;uint8_t v=boardGet(i);if(v==1){d.drawLine(x-4,y-4,x+4,y+4,SSD1306_WHITE);d.drawLine(x-4,y+4,x+4,y-4,SSD1306_WHITE);}if(v==2)d.drawCircle(x,y,4,SSD1306_WHITE);}textAt(1,20,host?"X":"O");textAt(1,35,gs.turn==(host?1:2)?"Your":"Peer");textAt(1,44,"turn");}
+ if(gs.done){String msg=gs.done==3?"DRAW":gs.done==(host?1:2)?"YOU WIN":"PEER WINS";d.fillRect(13,25,102,28,SSD1306_BLACK);d.drawRoundRect(13,25,102,28,3,SSD1306_WHITE);textAt(22,29,msg);textAt(18,42,"SELECT exit");}}
+void render(){if(!displayOK)return;d.clearDisplay();d.setTextWrap(false);
+ if(!caller.isEmpty()){header("INCOMING CALL");d.drawCircle(13,29,8,SSD1306_WHITE);d.drawLine(9,25,16,33,SSD1306_WHITE);textAt(25,19,caller.substring(0,17));textAt(25,31,caller.substring(17,34));footer("SELECT dismiss");d.display();return;}
+ switch(screen){case HOME:{header("POCKETHUB");String t=clockStr();textAt(34,15,t,2);textAt(3,35,online()?"PEER ONLINE":"PEER OFFLINE");textAt(88,35,bleAuthed()?"BLE+":"BLE-");textAt(3,45,result.substring(0,20));footer("SEL Menu  DOWN Link");break;}
+ case MENU:header("APPLICATIONS");listDraw(menus,menuN,menuIndex);footer("SELECT Open");break;
+ case QUICK:header("QUICK MESSAGE");listDraw(quick,7,quickIndex);footer("SELECT Send");break;
+ case COMPOSE:case PHONE:{bool ph=screen==PHONE;header(ph?"PHONE DIALER":"COMPOSE");textAt(2,14,editor.length()?editor:"_");char c=ph?"0123456789+"[letter%11]:groups[group][letter];if(lower&&!ph)c=tolower(c);d.drawRoundRect(2,25,24,24,3,SSD1306_WHITE);textAt(8,30,String(c),2);textAt(31,25,ph?"Digits / +":groups[group]);textAt(31,36,"SEL Add");textAt(31,46,"BACK Delete");footer(ph?"HOLD SEL Dial":"HOLD SEL Send");break;}
+ case INBOX:header("INBOX");if(histCount){textAt(2,14,String(histIndex+1)+"/"+String(histCount)+" "+historyRoute[histIndex]);textAt(2,26,history[histIndex]);textAt(2,40,historyTime[histIndex]);}else textAt(2,25,"No messages yet");footer("SELECT Quick reply");break;
+ case CONTACTS:header("CONTACTS");if(contactCount){textAt(2,16,contacts[contactIndex]);textAt(2,28,numbers[contactIndex]);textAt(2,42,String(contactIndex+1)+"/"+String(contactCount));}else{textAt(2,18,"No contacts");textAt(2,30,"Add via phone/web");}footer("SELECT Dial");break;
+ case GAMES:header("GAME CENTER");listDraw(gameNames,6,gameIndex);footer(gameIndex<4?"2P | SELECT Invite":"1P | SELECT Play");break;
+ case PLAY:gameDraw();break;
+ case LINK:{header("ACTIVE SWITCH");bool scanning=(int32_t)(scanUntil-millis())>0;String msg=online()?"PEER CONNECTED":scanning?"Searching...":"No peer found";textAt(2,15,msg);textAt(2,27,String("ESP-NOW: ")+(recent(espAt,6500)?"LINK":espOK?"READY":"OFF"));textAt(2,38,String("NRF24: ")+(recent(rfAt,6500)&&autoRF?"LINK":!autoRF?"OFF":rfOK?"SPI OK":"OFFLINE"));if(scanning){d.drawRect(2,48,124,5,SSD1306_WHITE);d.fillRect(3,49,((millis()/40)%120)+1,3,SSD1306_WHITE);}footer("SELECT Rescan");break;}
+ case BLE_PAGE:header("BLUETOOTH");textAt(2,15,bleAuthed()?"Authenticated":bleLinked.load()?"Auth required":"Advertising");textAt(2,26,"PocketHub Bluetooth");textAt(2,37,"Node "+String(NODE_ID));textAt(2,46,"BLE GATT / phone app");footer("BACK Menu");break;
+ case WIFI_PAGE:header("WI-FI DASHBOARD");textAt(2,15,apOK?"Hotspot ready":"AP failed");textAt(2,27,WIFI_NAME);textAt(2,39,WiFi.softAPIP().toString());textAt(2,46,"Clients: "+String(WiFi.softAPgetStationNum()));footer("BACK Menu");break;
+ case RF_PAGE:header("NRF24 DIAGNOSTIC");textAt(2,15,String("NRF: ")+(autoRF?"AUTO":"DISABLED"));textAt(2,25,String("SPI: ")+(rfOK?"OK":"OFFLINE"));textAt(2,35,String("Peer: ")+(recent(rfAt,6500)&&autoRF?"NRF LINK":"NO NRF LINK"));textAt(2,45,"Last: "+lastRoute+" CH76");footer("SELECT Test again");break;
+ case SETTINGS:{header("SETTINGS");String a=String(settingIndex==0?"> ":"  ")+"Sound: "+(sound?"ON":"OFF");String b=String(settingIndex==1?"> ":"  ")+"NRF auto: "+(autoRF?"ON":"OFF");textAt(2,19,a);textAt(2,34,b);footer("SELECT Toggle");break;}
+ case ABOUT:header("ABOUT / "+String(aboutIndex+1));if(aboutIndex==0){textAt(2,14,"PocketHub v5.1");textAt(2,24,"ESP32 DevKit V1");textAt(2,34,"128x64 OLED / 6 keys");textAt(2,44,"NRF24 + buzzer");}else if(aboutIndex==1){textAt(2,14,"Li-ion battery");textAt(2,24,"Charging module");textAt(2,34,"Boost converter");textAt(2,44,"3.3V supply");}else{textAt(2,14,"Heap: "+String(ESP.getFreeHeap()));textAt(2,24,"TX/RX: "+String(sent)+"/"+String(received));textAt(2,34,"Failed: "+String(failed));textAt(2,44,"Uptime: "+String(millis()/1000)+"s");}footer("SELECT GPIO Pins");break;
+ case PINS:header("GPIO / "+String(pinIndex+1));if(pinIndex==0){textAt(2,14,"LEFT 13    UP 14");textAt(2,24,"RIGHT 27   BACK 12");textAt(2,34,"DOWN "+String(pins[3]));textAt(2,44,"SELECT "+String(pins[5]));}else if(pinIndex==1){textAt(2,14,"OLED SDA 32");textAt(2,24,"OLED SCL 33");textAt(2,34,"I2C 0x3C");textAt(2,44,"BUZZER 22");}else{textAt(2,14,"NRF CE21 CSN4");textAt(2,24,"SCK23 MOSI18 MISO5");textAt(2,34,"NRF supply 3.3V");textAt(2,44,"IRQ not connected");}footer("UP/DOWN Next page");break;
+ }d.display();}
+void bootLogo(String step,int percent){if(!displayOK)return;d.clearDisplay();d.drawRoundRect(3,3,122,58,6,SSD1306_WHITE);textAt(10,11,"POCKETHUB",2);textAt(18,31,"N2 / V5.1");textAt(9,43,step);d.drawRect(9,53,110,5,SSD1306_WHITE);d.fillRect(10,54,108*percent/100,3,SSD1306_WHITE);d.display();}
+void setup(){Serial.begin(115200);for(uint8_t p:pins)pinMode(p,INPUT_PULLUP);pinMode(BUZZER,OUTPUT);digitalWrite(BUZZER,LOW);Wire.begin(OLED_SDA,OLED_SCL);displayOK=d.begin(SSD1306_SWITCHCAPVCC,0x3C,false,false);bootLogo("System init",20);rxQueue=xQueueCreate(24,sizeof(Received));cmdQueue=xQueueCreate(10,sizeof(Command));if(!rxQueue||!cmdQueue){Serial.println("Queue allocation failed");result="Memory error";return;}SPI.begin(SCK_PIN,MISO_PIN,MOSI_PIN,CSN);rfOK=startRF();bootLogo(rfOK?"NRF SPI ready":"NRF offline",45);startWiFi();espOK=startNow();bootLogo("Wi-Fi / ESP-NOW",75);startBLE();bootLogo("BLE ready",100);Serial.printf("PocketHub N%d RF=%d NOW=%d AP=%d\n",NODE_ID,rfOK,espOK,apOK);startDiscovery();screen=HOME;}
+void loop(){if(!rxQueue||!cmdQueue){delay(20);return;}readButtons();web.handleClient();serviceBLE();serviceTransport();Received r{};for(int i=0;i<14&&xQueueReceive(rxQueue,&r,0)==pdTRUE;i++)processPacket(r.p,r.route);serviceGame();if(!caller.isEmpty()){if(elapsed(callerAt,30000))caller="";else if(sound&&((millis()-callerAt)%2000)<450)beepUntil=millis()+30;}digitalWrite(BUZZER,sound&&beepUntil&&(int32_t)(beepUntil-millis())>0?HIGH:LOW);if(elapsed(drawAt,75)){drawAt=millis();render();}delay(2);}
